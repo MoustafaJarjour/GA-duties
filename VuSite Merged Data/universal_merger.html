@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Universal VuSitu Data Extractor</title>
+    <style>
+        body { font-family: sans-serif; padding: 20px; background-color: #f9f9f9; }
+        .container { background: white; border: 1px solid #ccc; padding: 20px; border-radius: 8px; max-width: 650px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+        .input-group { margin-bottom: 20px; padding: 15px; border: 1px dashed #aaa; background: #fafafa; border-radius: 6px; }
+        button { margin-top: 10px; padding: 12px 20px; background: #002378; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 16px; width: 100%; font-weight: bold; }
+        button:hover { background: #00154a; }
+        .note { font-size: 0.9em; color: #555; margin-top: 10px; }
+        label { font-weight: bold; display: block; margin-bottom: 8px; }
+        #status { font-weight: bold; color: #002378; text-align: center; line-height: 1.5; }
+        .warning { color: #d9534f; }
+        .tolerance-input { padding: 5px; width: 80px; font-size: 14px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Universal Data Extractor</h2>
+
+    <div class="input-group">
+        <label>1. Select HTML Log(s):</label>
+        <p class="note" style="margin-top:0;">Select the HTML files. The parser will automatically detect columns and location.</p>
+        <input type="file" id="htmlInput" multiple accept=".html">
+    </div>
+
+    <div class="input-group">
+        <label>2. Conflict Resolution Tolerance:</label>
+        <p class="note" style="margin-top:0;">If sensor values differ by less than this amount, they are considered harmless duplicates (due to minor calibration/barometric drift) and only one is kept.</p>
+        <input type="number" id="toleranceInput" class="tolerance-input" value="0.05" step="0.01">
+    </div>
+    
+    <button onclick="processFiles()">Extract and Download JSON</button>
+    <p id="status"></p>
+</div>
+
+<script>
+    // Approximate equality check for numeric values
+    function areRowsEqual(row1, row2, tolerance) {
+        const keys1 = Object.keys(row1);
+        const keys2 = Object.keys(row2);
+        
+        if (keys1.length !== keys2.length) return false;
+        
+        for (let key of keys1) {
+            const val1 = row1[key];
+            const val2 = row2[key];
+            
+            // If both are numbers, check if the difference is within the allowed tolerance
+            if (typeof val1 === 'number' && typeof val2 === 'number') {
+                if (Math.abs(val1 - val2) > tolerance) {
+                    return false; // Difference is too large, it is a real conflict
+                }
+            } else {
+                // For strings (like 'Date Time') or nulls, use strict exact matching
+                if (val1 !== val2) {
+                    return false;
+                }
+            }
+        }
+        return true; // Rows are "close enough"
+    }
+
+    async function processFiles() {
+        const htmlInput = document.getElementById('htmlInput');
+        const statusEl = document.getElementById('status');
+        const tolerance = parseFloat(document.getElementById('toleranceInput').value) || 0.05;
+        
+        if (htmlInput.files.length === 0) {
+            statusEl.innerText = "Please select at least one HTML file to process!";
+            return;
+        }
+
+        statusEl.innerHTML = "Processing files... Please wait.";
+        let allData = [];
+        let siteName = "Unknown_Site"; 
+
+        // --- DYNAMICALLY LOAD HTML FILES ---
+        const parseCell = (text) => {
+            const cleanText = text.trim();
+            return cleanText === "" ? null : parseFloat(cleanText);
+        };
+
+        for (let file of htmlInput.files) {
+            const text = await file.text(); 
+            const parser = new DOMParser();
+            const doc = parser.parseFromString(text, "text/html");
+            
+            const locationNode = doc.querySelector('td[isi-property="Name"] span[isi-value]');
+            if (locationNode && locationNode.innerText.trim() !== "") {
+                siteName = locationNode.innerText.trim();
+            }
+            
+            let fileHeaders = [];
+            const headerRow = doc.querySelector('tr.dataHeader[isi-data-table]');
+            if (headerRow) {
+                headerRow.querySelectorAll('td').forEach(td => {
+                    fileHeaders.push(td.innerText.trim());
+                });
+            }
+            
+            const rows = doc.querySelectorAll('tr.data');
+            rows.forEach(row => {
+                const cells = row.querySelectorAll('td');
+                if (cells.length === fileHeaders.length && fileHeaders.length > 0) {
+                    let rowObj = {};
+                    cells.forEach((cell, index) => {
+                        let colName = fileHeaders[index];
+                        if (index === 0) {
+                            rowObj["Date Time"] = cell.innerText.trim();
+                        } else {
+                            rowObj[colName] = parseCell(cell.innerText);
+                        }
+                    });
+                    allData.push(rowObj);
+                }
+            });
+        }
+
+        // --- MERGE, DEDUPLICATE (WITH TOLERANCE) & FIND CONFLICTS ---
+        const validDataMap = new Map();
+        const conflictDataMap = new Map();
+        let safeDuplicatesRemoved = 0;
+        
+        allData.forEach(row => {
+            const time = row["Date Time"];
+            
+            // Check existing conflicts
+            if (conflictDataMap.has(time)) {
+                const conflicts = conflictDataMap.get(time);
+                if (!conflicts.some(c => areRowsEqual(c, row, tolerance))) {
+                    conflicts.push(row);
+                } else {
+                    safeDuplicatesRemoved++;
+                }
+            } 
+            // Check against valid master data
+            else if (validDataMap.has(time)) {
+                const existingRow = validDataMap.get(time);
+                if (areRowsEqual(existingRow, row, tolerance)) {
+                    safeDuplicatesRemoved++;
+                } else {
+                    validDataMap.delete(time);
+                    conflictDataMap.set(time, [existingRow, row]);
+                }
+            } 
+            // Entirely new timestamp
+            else {
+                validDataMap.set(time, row);
+            }
+        });
+
+        const finalData = Array.from(validDataMap.values()).sort((a, b) => {
+            return new Date(a["Date Time"]) - new Date(b["Date Time"]);
+        });
+
+        // --- PREPARE OUTPUT MESSAGES ---
+        let statusMessage = `Location Detected: <b>${siteName}</b><br>Cleaned Data: ${finalData.length} rows.<br>Harmless Duplicates Removed: ${safeDuplicatesRemoved}.<br>`;
+        if (conflictDataMap.size > 0) {
+            statusMessage += `<span class='warning'>WARNING: Found ${conflictDataMap.size} major conflicting timestamps outside of tolerance limit! Generating secondary report...</span>`;
+        } else {
+            statusMessage += `Data is perfect. No major conflicts found!`;
+        }
+        statusEl.innerHTML = statusMessage;
+
+        // --- EXPORT FILES ---
+        const today = new Date().toISOString().slice(0, 10);
+        
+        const downloadFile = (dataObj, filename) => {
+            const jsonString = JSON.stringify(dataObj, null, 2);
+            const blob = new Blob([jsonString], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        };
+
+        downloadFile(finalData, `${siteName.replace(/\s+/g, '_')}_Master_${today}.json`);
+
+        if (conflictDataMap.size > 0) {
+            const conflictsObject = Object.fromEntries(conflictDataMap);
+            setTimeout(() => {
+                downloadFile(conflictsObject, `${siteName.replace(/\s+/g, '_')}_Conflicts_${today}.json`);
+            }, 1000); 
+        }
+    }
+</script>
+
+</body>
+</html>
